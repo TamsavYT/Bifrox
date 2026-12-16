@@ -6,12 +6,19 @@ use bytes::{Buf, BufMut, Bytes};
 use crc32fast::Hasher;
 use thiserror::Error;
 
-/// Magic byte for [`RecordBatch`], the log's only entry format. Distinct from every other
-/// magic byte in use: `0xB0`, the versioned inter-node envelope every frame between
-/// brokers now travels in (`src/replication/envelope.rs`), the client wire protocol's
-/// `0xF1` versioned envelope (`src/protocol/wire.rs`), `0xCE`/`0xCF`
-/// (share-group/consumer-offset snapshot magics), and the 4-byte `0xCAFEBABE` auth
-/// preamble.
+/// Magic byte for [`RecordBatch`], the log's only entry format. The other magic bytes in
+/// use are `0xB0`, the versioned inter-node envelope every frame between brokers travels
+/// in (`src/replication/envelope.rs`); `0xF1`, the client wire protocol's versioned
+/// envelope (`src/protocol/wire.rs`); `0xCF`, used by both the consumer-offset and
+/// share-group snapshot logs (`src/consumer_group.rs`, `src/server/share/manager.rs`);
+/// and the 4-byte `0xCAFEBABE` auth preamble.
+///
+/// Those two snapshot logs sharing `0xCF` is not a conflict today — each is parsed only by
+/// its own module, and a magic byte only disambiguates records within one file — but it
+/// does mean the value no longer identifies which of the two a given file is. Point one
+/// module's parser at the other's file and the magic check passes; only the CRC catches
+/// it. `0xCE` was the share-group value before its format was versioned and is now unused,
+/// so a new format wanting a distinct byte should take that rather than a third value.
 pub const BATCH_MAGIC_BYTE: u8 = 0xC0;
 
 /// Bytes fixed for every batch, from the `magic` byte through `record_count` inclusive —

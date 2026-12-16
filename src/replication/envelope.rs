@@ -54,8 +54,9 @@ use bytes::{Buf, BufMut};
 ///
 /// Distinct from every other magic in use: the log's `0xC0` record batch
 /// (`protocol::batch`), the client protocol's `0xF1` versioned envelope
-/// (`protocol::wire`), `0xCE`/`0xCF` (share-group / consumer-offset snapshots), and the
-/// 4-byte `0xCAFEBABE` auth preamble. It also differs from the pre-versioning inter-node
+/// (`protocol::wire`), `0xCF` (shared by the consumer-offset and share-group snapshot
+/// logs — see `BATCH_MAGIC_BYTE`'s note on that), and the 4-byte `0xCAFEBABE` auth
+/// preamble. It also differs from the pre-versioning inter-node
 /// magics it replaces (`0xAA`, `0xAC`, `0xAE`, `0xAF`, `0xBB`), so a broker still speaking
 /// those is rejected as unknown rather than misparsed.
 pub const INTER_NODE_MAGIC: u8 = 0xB0;
