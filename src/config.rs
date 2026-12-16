@@ -334,7 +334,8 @@ pub struct EngineConfig {
     pub retention_bytes: Option<u64>,
     /// Log Retention threshold in milliseconds (optional, e.g. 24 hours)
     pub retention_millis: Option<u64>,
-    /// Interval for running background retention garbage collector
+    /// Interval for running the background retention/compaction sweep
+    /// (`retention.check.interval.ms` / `log.retention.check.interval.ms`).
     pub retention_check_interval: Duration,
     /// Server-default Log Cleanup Policy (cleanup.policy / log.cleanup.policy)
     pub cleanup_policy: CleanupPolicy,
@@ -384,11 +385,12 @@ pub struct EngineConfig {
     /// How long a replica may go without acknowledging a replicated write before the
     /// partition leader drops it from the ISR (`replica.lag.time.max.ms`).
     pub replica_lag_max_ms: u64,
-    /// How often the ISR-membership and broker-liveness sweep runs.
+    /// How often the ISR-membership and broker-liveness sweep runs
+    /// (`isr.check.interval.ms`).
     pub isr_check_interval_ms: u64,
     /// How long a broker may go without a heartbeat ACK before the cluster leader
     /// considers it dead and, for any partition it currently leads, elects a new leader
-    /// from the remaining ISR.
+    /// from the remaining ISR (`broker.down.threshold.ms`).
     pub broker_down_threshold_ms: u64,
     /// Whether a partition may fail over to a replica outside the last-known ISR when no
     /// in-sync replica survives a leader's death (`unclean.leader.election.enable`).
@@ -978,6 +980,51 @@ impl EngineConfig {
                             config.default_replication_factor = v.max(1);
                         }
                     }
+                    // How long a replica may go without acknowledging before the partition
+                    // leader drops it from the ISR. Clamped to a positive value: at zero
+                    // every replica reads as lagging the instant it is checked, which
+                    // would collapse every ISR to the leader alone.
+                    "replica.lag.time.max.ms" => {
+                        if let Ok(v) = value.parse::<u64>() {
+                            config.replica_lag_max_ms = v.max(1);
+                        }
+                    }
+                    // How often the ISR-membership and broker-liveness sweep runs. A zero
+                    // interval would spin the sweep continuously, so clamp to 1ms and let
+                    // the operator own anything above that.
+                    "isr.check.interval.ms" => {
+                        if let Ok(v) = value.parse::<u64>() {
+                            config.isr_check_interval_ms = v.max(1);
+                        }
+                    }
+                    // How long a broker may go without a heartbeat ACK before the cluster
+                    // leader declares it dead and fails over the partitions it leads.
+                    // Below the heartbeat interval this would evict healthy brokers
+                    // between their own heartbeats, but that relationship is the
+                    // operator's to judge against their network, so only zero is refused.
+                    "broker.down.threshold.ms" => {
+                        if let Ok(v) = value.parse::<u64>() {
+                            config.broker_down_threshold_ms = v.max(1);
+                        }
+                    }
+                    // Whether a partition may fail over to a replica outside the
+                    // last-known ISR when no in-sync replica survives. This trades
+                    // durability for availability, so it is parsed strictly: anything
+                    // that is not a recognised bool leaves the safe default in place
+                    // rather than being read as consent to lose data.
+                    "unclean.leader.election.enable" => {
+                        if let Ok(v) = value.parse::<bool>() {
+                            config.allow_unclean_leader_election = v;
+                        }
+                    }
+                    // Interval for the background retention/compaction sweep. Expressed in
+                    // milliseconds on the wire but held as a `Duration`, so it converts
+                    // here rather than storing a second unit-carrying field.
+                    "retention.check.interval.ms" | "log.retention.check.interval.ms" => {
+                        if let Ok(v) = value.parse::<u64>() {
+                            config.retention_check_interval = Duration::from_millis(v.max(1));
+                        }
+                    }
                     "retention.bytes" | "log.retention.bytes" => {
                         if let Ok(v) = value.parse() {
                             config.retention_bytes = Some(v);
@@ -1324,5 +1371,184 @@ mod share_state_sync_policy_tests {
             ShareStateSyncPolicy::Buffered,
             "an unrecognized value must be ignored, not panic, leaving the default in place"
         );
+    }
+}
+
+/// Covers the five settings whose doc comments named a property key while
+/// `from_properties_file` had no arm for them — so every one was silently pinned to its
+/// compiled-in default for anyone configuring the broker from a file. Two of them,
+/// `unclean.leader.election.enable` and `replica.lag.time.max.ms`, decide when a partition
+/// may fail over outside its ISR; an operator believing they had set those and finding the
+/// default still in force is the failure these tests exist to prevent recurring.
+#[cfg(test)]
+mod replication_config_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn write_temp_properties(contents: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "bifrox_repl_config_test_{}_{}_{}.properties",
+            std::process::id(),
+            nanos,
+            count
+        ));
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn load(contents: &str) -> EngineConfig {
+        let path = write_temp_properties(contents);
+        let config = EngineConfig::from_properties_file(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        config
+    }
+
+    #[test]
+    fn every_replication_setting_round_trips_from_a_properties_file() {
+        let config = load(
+            "replica.lag.time.max.ms=45000\n\
+             isr.check.interval.ms=750\n\
+             broker.down.threshold.ms=90000\n\
+             unclean.leader.election.enable=true\n\
+             retention.check.interval.ms=2500\n",
+        );
+
+        assert_eq!(config.replica_lag_max_ms, 45_000);
+        assert_eq!(config.isr_check_interval_ms, 750);
+        assert_eq!(config.broker_down_threshold_ms, 90_000);
+        assert!(
+            config.allow_unclean_leader_election,
+            "unclean.leader.election.enable=true must reach the field; this is the setting \
+             that decides whether a partition may fail over outside its ISR"
+        );
+        assert_eq!(
+            config.retention_check_interval,
+            Duration::from_millis(2_500)
+        );
+    }
+
+    /// The field is a `Duration` but the key is in milliseconds, so the alias and the
+    /// conversion are both worth pinning — a silent unit mix-up here would change how
+    /// often retention runs by three orders of magnitude.
+    #[test]
+    fn retention_check_interval_accepts_the_log_prefixed_alias() {
+        let config = load("log.retention.check.interval.ms=400\n");
+        assert_eq!(config.retention_check_interval, Duration::from_millis(400));
+    }
+
+    /// Zero is an operator typo rather than an intent for all four interval settings: a
+    /// zero lag window marks every replica out of sync the moment it is checked, and a
+    /// zero sweep interval spins continuously. Clamping keeps the floor honest, matching
+    /// what `log.cleaner.threads` already does.
+    #[test]
+    fn zero_intervals_clamp_to_one_rather_than_taking_effect() {
+        let config = load(
+            "replica.lag.time.max.ms=0\n\
+             isr.check.interval.ms=0\n\
+             broker.down.threshold.ms=0\n\
+             retention.check.interval.ms=0\n",
+        );
+        assert_eq!(config.replica_lag_max_ms, 1);
+        assert_eq!(config.isr_check_interval_ms, 1);
+        assert_eq!(config.broker_down_threshold_ms, 1);
+        assert_eq!(config.retention_check_interval, Duration::from_millis(1));
+    }
+
+    /// An unparseable value must leave the default in place rather than panic, matching
+    /// every other arm in `from_properties_file`. For the unclean-election flag this is
+    /// load-bearing: a typo must never be read as consent to accept data loss.
+    #[test]
+    fn unparseable_values_leave_the_safe_defaults_in_place() {
+        let defaults = EngineConfig::default();
+        let config = load(
+            "replica.lag.time.max.ms=soon\n\
+             unclean.leader.election.enable=yes please\n\
+             retention.check.interval.ms=often\n",
+        );
+
+        assert_eq!(config.replica_lag_max_ms, defaults.replica_lag_max_ms);
+        assert!(
+            !config.allow_unclean_leader_election,
+            "a value that is not a recognised bool must not enable unclean leader election"
+        );
+        assert_eq!(
+            config.retention_check_interval,
+            defaults.retention_check_interval
+        );
+    }
+
+    /// Guards a different failure than the round-trip test above: an arm that enables the
+    /// flag but silently ignores a later `false`, so an operator who turns it back off in
+    /// their config finds it still on. Asserting `false` cannot catch a *missing* arm —
+    /// with no arm the field simply stays at its `false` default and the assertion holds
+    /// either way — which is why the round-trip test asserts `true` and this one sets
+    /// `true` before `false`.
+    #[test]
+    fn an_explicit_false_overrides_an_earlier_true() {
+        let config = load(
+            "unclean.leader.election.enable=true\n\
+             unclean.leader.election.enable=false\n",
+        );
+        assert!(
+            !config.allow_unclean_leader_election,
+            "the later explicit false must win; a no-op arm would leave this true"
+        );
+    }
+
+    /// A file that mentions none of these keys must still produce the documented
+    /// defaults, so the new arms cannot have changed behaviour for existing configs.
+    #[test]
+    fn omitting_the_keys_preserves_the_documented_defaults() {
+        let config = load("node.id=7\n");
+        let defaults = EngineConfig::default();
+
+        assert_eq!(config.node_id, 7, "sanity: the file was actually read");
+        assert_eq!(config.replica_lag_max_ms, defaults.replica_lag_max_ms);
+        assert_eq!(config.isr_check_interval_ms, defaults.isr_check_interval_ms);
+        assert_eq!(
+            config.broker_down_threshold_ms,
+            defaults.broker_down_threshold_ms
+        );
+        assert!(!config.allow_unclean_leader_election);
+        assert_eq!(
+            config.retention_check_interval,
+            defaults.retention_check_interval
+        );
+    }
+}
+
+#[cfg(test)]
+mod sample_config_tests {
+    use super::*;
+
+    /// The shipped sample configs are the first thing an operator copies, so a key that is
+    /// documented there but silently ignored by the parser is the same defect this change
+    /// fixed. Loading each one and checking the values land guards that pairing directly.
+    #[test]
+    fn shipped_sample_configs_parse_their_replication_settings() {
+        for node in 1..=3 {
+            let path = format!("config/server-node{node}.properties");
+            let config = EngineConfig::from_properties_file(&path)
+                .unwrap_or_else(|e| panic!("{path} failed to load: {e}"));
+
+            assert_eq!(config.replica_lag_max_ms, 10_000, "{path}");
+            assert_eq!(config.isr_check_interval_ms, 2_000, "{path}");
+            assert_eq!(config.broker_down_threshold_ms, 30_000, "{path}");
+            assert!(
+                !config.allow_unclean_leader_election,
+                "{path} must ship with unclean leader election disabled"
+            );
+            assert_eq!(
+                config.retention_check_interval,
+                Duration::from_secs(10),
+                "{path}"
+            );
+        }
     }
 }

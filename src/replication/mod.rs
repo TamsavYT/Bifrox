@@ -1041,8 +1041,8 @@ impl ReplicationManager {
     /// (its only caller as of issue #22 — data topics converge their watermark via the
     /// `leader_watermark` carried on every pull fetch response instead).
     ///
-    /// This sends the same 0xAA packet carrying zero frames: the follower's decoder skips
-    /// the (empty) record loop and applies the watermark clamp. Failures are logged, not
+    /// This sends the same `ReplicationPush` frame carrying zero entries: the follower's
+    /// decoder skips the (empty) entry loop and applies the watermark clamp. Failures are logged, not
     /// propagated — the write is already durable and committed on the leader, and the next
     /// push or fetch carries the watermark again.
     /// Pushes frames to a single peer, rather than to every replication target.
@@ -1442,13 +1442,20 @@ pub async fn send_leader_heartbeat(
     decode_heartbeat_ack(&payload, peer_addr)
 }
 
-/// Streams replication batch frames to a peer follower node over TCP (0xAA protocol).
+/// Streams replication batch entries to a peer follower node, as a `ReplicationPush`
+/// frame inside the versioned inter-node envelope (`src/replication/envelope.rs`).
 ///
-/// Wire format: `[0xAA] [ClusterId: pascal] [Topic: pascal] [Partition: 4b] [Epoch: 8b] [Count: 4b] [RecordBatch...]`
+/// The envelope supplies `[0xB0][version: 2b][frame_type: 1b][payload_len: 4b]`; this
+/// builds the payload:
+/// `[ClusterId: pascal] [Topic: pascal] [Partition: 4b] [Epoch: 8b] [LeaderHw: 8b]
+///  [EntriesLen: 4b] [entry bytes] [extensions]`
+///
+/// `EntriesLen` counts *bytes*, not entries — the follower walks the region by each
+/// entry's own declared length rather than by a record count.
 ///
 /// CRIT-01: cluster_id is prepended immediately after the magic byte so followers can authenticate
 /// the sender before touching any partition state.
-// The 0xAA packet genuinely carries this many independent fields; bundling them into a
+// The push payload genuinely carries this many independent fields; bundling them into a
 // struct purely to satisfy the lint would add indirection without making the call sites
 // clearer.
 #[allow(clippy::too_many_arguments)]
